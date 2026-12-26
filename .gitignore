@@ -1,0 +1,15 @@
+# ROM images are never committed. Bring your own dump.
+*.nes
+*.fds
+*.rom
+*.unf
+*.unif
+roms/
+
+# Build products
+build/
+__pycache__/
+*.pyc
+
+# Local emulator / toolchain copies
+.tools/
