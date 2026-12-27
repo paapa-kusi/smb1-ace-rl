@@ -20,14 +20,16 @@ import shutil
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image
 
 import asm6502
 import encode_ace_inputs as ace
 import fastnes
 import mesen
+import panel
 import ram_map
 import record_video
 import romfile
@@ -122,18 +124,9 @@ def plot(rows: list[dict], stats: dict[str, np.ndarray], path: Path) -> None:
 
 
 # ---- pictures ------------------------------------------------------------------------------------
-def caption_font():
-    return ImageFont.load_default(13)
-
-
-def frame(picture: np.ndarray, text: str) -> np.ndarray:
-    """512 x 480, nearest neighbour. The caption covers the 8 top lines, which a TV does not show."""
-    im = Image.fromarray(picture).resize((512, 480), Image.NEAREST)
-    d = ImageDraw.Draw(im)
-    d.fontmode = "1"
-    d.rectangle((0, 0, 511, 15), fill=(0, 0, 0))
-    d.text((6, 0), text, fill=(255, 255, 255), font=caption_font())
-    return np.asarray(im)
+def frame(picture: np.ndarray, side: np.ndarray) -> np.ndarray:
+    """832 x 480: the NES picture at twice its size, and the panel."""
+    return np.concatenate((picture.repeat(2, 0).repeat(2, 1), side), 1)
 
 
 def write_gif(path: Path, count: int, picture, ms: list[int]) -> None:
@@ -162,26 +155,63 @@ def write_gif(path: Path, count: int, picture, ms: list[int]) -> None:
                    transparency=clear, disposal=1, optimize=False)
 
 
-def scenes(boot: int, log: list[dict], eps) -> tuple[list, list]:
-    """-> clips for the GIF and for the video: (first row, last row + 1, step, caption)"""
+class Shot(NamedTuple):
+    row: int
+    ms: int                 # in the GIF
+    speed: str
+    episode: int | None
+
+
+def furthest_rows(model, boot: int, log: list[dict]) -> list[int]:
+    """One row per episode: where Mario first got as far as he ever would. For the time lapse."""
+    out, row = [], boot
+    for r in log:
+        best, at = -1, row
+        for i in range(r["frames"]):
+            model.go(1)
+            x = model.ram[0x6D] << 8 | model.ram[0x86]
+            if model.ram[0x772] == 3 and model.ram[0x0E] == 8 and x > best:
+                best, at = x, row + i
+        out.append(at)
+        row += r["frames"]
+    return out
+
+
+def scenes(boot: int, log: list[dict], peaks: list[int]) -> tuple[list[Shot], list[Shot], list, dict]:
+    """-> shots of the GIF, shots of the video, its sound (first row, frames, audible), and the episodes
+    shown from start to end: {episode: (first row, row that ends it)}"""
     start = [boot]
     for r in log:
         start.append(start[-1] + r["frames"])
-    span = lambda e: (start[e - 1], start[e])
-    n = len(log)
-    end = next((e for e in range(n, 0, -1) if log[e - 1]["cleared"]), n)
-    how = lambda e: "clears World 1-1" if log[e - 1]["cleared"] else "dies"
-    text = lambda e, more="": f"Episode {e}: {how(e)}. No controller input, explores {100 * eps(e):.2g}% of the time{more}"
-    trigger = "World 1-2: ratnes' glitch run (controller input)"
-    typing = "typing the agent into RAM through the controller ports"
-    dies = [e for e in (1, 10) if e < end]
-    gif = [(boot - 814, boot - 694, 4, trigger), (boot - 694, boot, 26, typing + ", x13")]
-    gif += [(*span(dies[0]), 6, text(dies[0], ", x2"))]
-    gif += [(*span(e), 10, text(e, ", x3")) for e in dies[1:]]
-    gif += [(*span(end), 10, text(end, ", x3"))]
-    video = [(boot - 1100, boot - 694, 1, trigger), (boot - 694, boot, 4, typing + ", x4")]
-    video += [(*span(e), 1, text(e)) for e in dies + [end]]
-    return gif, video
+    end = next((e for e in range(len(log), 0, -1) if log[e - 1]["cleared"]), len(log))
+    full = {e: (start[e - 1], start[e]) for e in sorted({1, 10, end}) if e <= end}
+    typing = boot - 694                                             # where the recorded run is replaced
+    gif, video, sound = [], [], []
+
+    def play(a, b, fast, episode=None, slow=1, hold=700):
+        """The row b as well: it holds the last update of an episode."""
+        n = 3 * fast
+        shots = [Shot(r, 50, f"{fast}x speed" if fast > 1 else "", episode) for r in range(a, b, n)]
+        if episode:
+            shots.append(Shot(b, hold, shots[-1].speed, episode))
+        gif.extend(shots)
+        rows = list(range(a, b + bool(episode), slow))
+        video.extend(Shot(r, 0, f"{slow}x speed" if slow > 1 else "", episode) for r in rows)
+        sound.append((a, len(rows), slow == 1))
+        if episode:
+            video.extend([video[-1]] * 45)
+            sound.append((b, 45, False))
+
+    play(typing - 160, typing, 1)
+    play(typing, boot, 4, slow=2)
+    for e, (a, b) in full.items():
+        if e == end:
+            lapse = [Shot(peaks[i - 1], 130, "time lapse", i) for i in range(max(k for k in full if k < e) + 1, e)]
+            gif.extend(lapse)
+            video.extend(s for s in lapse for _ in range(8))
+            sound.append((boot, 8 * len(lapse), False))
+        play(a, b, 2 if e == 1 else 3, e, hold=3000 if e == end else 700)
+    return gif, video, sound, full
 
 
 def policy(ram: bytes) -> str:
@@ -241,15 +271,12 @@ def main() -> None:
     last = boot + sum(r["frames"] for r in log)
     if last >= len(rows):
         raise SystemExit("the movie is too short: encode_ace_inputs.py --empty")
-    gif, video = scenes(boot, log, lambda e: epsilon(rom.prg, units, e))
+    gif, video, sound, full = scenes(boot, log, furthest_rows(fastnes.boot(rom.prg, units), boot, log))
     a.no_video |= a.no_pictures or os.name != "nt" or not shutil.which("ffmpeg")
-    want = set()
-    if not a.no_pictures:
-        want |= {r for lo, hi, step, _ in gif for r in range(lo, hi, step)}
-    if not a.no_video:
-        want |= {r for lo, hi, step, _ in video for r in range(lo, hi, step)}
+    want = {s.row for s in ([] if a.no_pictures else gif) + ([] if a.no_video else video)}
+    ram_rows = want | {last} | {r for lo, hi in full.values() for r in range(lo, hi + 1)}
     print(f"Mesen: {last:,} frames from power-on, {boot:,} of them with input ...", flush=True)
-    run = mesen.play(exe, rom.path, rows, want, [last], dict(boot=boot, units=units, episodes=a.episodes))
+    run = mesen.play(exe, rom.path, rows, want, ram_rows, dict(boot=boot, units=units, episodes=a.episodes))
 
     with open(CSV, "w", newline="") as f:
         w = csv.writer(f)
@@ -270,20 +297,41 @@ def main() -> None:
         raise SystemExit("FAILED: " + " ".join(run["remarks"][:5]))
     plot(run["episodes"], stats, ASSETS / "learning_curve.png")
 
-    index = {r: i for i, r in enumerate(sorted(want))}
-    pic = lambda r, t: frame(run["pics"][index[r]], t)
-    if not a.no_pictures:
-        shown = [(r, t, 100 if step == 26 else 70) for lo, hi, step, t in gif for r in range(lo, hi, step)]
-        shown[-1] = (*shown[-1][:2], 2500)
-        out = ASSETS / "demo.gif"
-        write_gif(out, len(shown), lambda i: pic(*shown[i][:2]), [m for *_, m in shown])
-        size = out.stat().st_size / 1e6
-        print(f"{out.name}: {sum(m for *_, m in shown) / 1000:.0f} s, {size:.2f} MB")
-        if size >= 8:
-            raise SystemExit("demo.gif is over 8 MB")
+    if a.no_pictures:
+        return
+    thoughts, updates = {}, 0
+    for lo, hi in full.values():
+        found, count = panel.follow(run["ram"], lo, hi)
+        thoughts |= {r: found[r] for r in found if r not in thoughts}
+        updates += count
+    print(f"panel: {updates} Q updates of episodes {', '.join(map(str, full))} recomputed, all equal to the console's")
+    # The game blanks the screen just before an episode ends: keep the last real picture there.
+    index, shown = {}, 0
+    for i, r in enumerate(sorted(want)):
+        shown = i if r < boot or (run["pics"][i] != run["pics"][i][0, 0]).any() else shown
+        index[r] = shown
+    done = [(r["max_x"], bool(r["cleared"])) for r in run["episodes"]]
+
+    def pic(s: Shot) -> np.ndarray:
+        ram, e = run["ram"][s.row], s.episode
+        more = {}
+        if e:
+            over = s.row >= full[e][1] if e in full else False
+            far = max((run["ram"][r][0x6D] << 8 | run["ram"][r][0x86] for r in range(full[e][0], s.row + 1)
+                       if run["ram"][r][0x772] == 3 and run["ram"][r][0x0E] == 8), default=0) if e in full else done[e - 1][0]
+            more = dict(episode=e, now=thoughts[s.row] if e in full else panel.snapshot(ram), total=a.episodes,
+                        history=done[:e - 1] + [done[e - 1] if over or e not in full else (far, False)],
+                        explore=epsilon(rom.prg, units, e))
+        return frame(run["pics"][index[s.row]], panel.draw(s.row, rows[s.row], s.speed, movie.mark, ram, cells=movie.cells, **more))
+
+    out = ASSETS / "demo.gif"
+    write_gif(out, len(gif), lambda i: pic(gif[i]), [s.ms for s in gif])
+    size = out.stat().st_size / 1e6
+    print(f"{out.name}: {sum(s.ms for s in gif) / 1000:.0f} s, {size:.2f} MB")
+    if size >= 8:
+        raise SystemExit("demo.gif is over 8 MB")
     if not a.no_video:
-        record_video.record(exe, rom.path, rows[:boot], last, ram, [c[:3] for c in video],
-                            (pic(r, t) for lo, hi, step, t in video for r in range(lo, hi, step)), ASSETS / "training_highlights.mp4")
+        record_video.record(exe, rom.path, rows[:boot], last, run["ram"][last], sound, map(pic, video), ASSETS / "training_highlights.mp4")
 
 
 if __name__ == "__main__":

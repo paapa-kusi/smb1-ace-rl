@@ -112,8 +112,8 @@ def sound_process(*args) -> None:
 
 
 def record(exe: Path, rom: Path, rows, last: int, final_ram: bytes, clips, pictures, out: Path) -> bool:
-    """clips: [(first row, last row + 1, step)]; pictures: one RGB array per row that is shown, all the
-    same size. A clip with a step above 1 is a fast-forward and stays silent. Writes `out`."""
+    """clips: [(first row, number of pictures, with sound)]; pictures: that many RGB arrays, all the
+    same size. Fast-forwards and stills have no sound. Writes `out`."""
     dll = exe.with_name("MesenCore.dll")
     if not dll.exists():
         print(f"no video: {dll} is missing. Open that Mesen once, it unpacks the file itself")
@@ -134,12 +134,12 @@ def record(exe: Path, rom: Path, rows, last: int, final_ram: bytes, clips, pictu
             c.setparams(w.getparams())
             size, rate = w.getsampwidth() * w.getnchannels(), w.getframerate()
             shown = done = 0
-            for a, b, step in clips:
-                shown += len(range(a, b, step))
+            for a, length, audible in clips:
+                shown += length
                 count = round(shown * FRAME * rate) - done      # from the total, so nothing drifts
                 done += count
                 w.setpos(min(round(a * FRAME * rate), w.getnframes()))
-                data = w.readframes(count) if step == 1 else b""
+                data = w.readframes(count) if audible else b""
                 c.writeframes(data.ljust(count * size, b"\0"))
         pictures = iter(pictures)
         picture = next(pictures)

@@ -4,7 +4,9 @@
 
 **A Q-learning agent in 254 bytes of 6502 code, typed into an unmodified *Super Mario Bros.* through the controller ports. Then nobody touches the controllers again, and Mario learns World 1-1.**
 
-![A glitch in World 1-2, the agent being typed in, then Mario alone: episode 1 dies, episode 10 dies, episode 80 clears the level](assets/demo.gif)
+![Left: the game. Right: both controllers, what the agent sees, its Q values and its Q table. A glitch in World 1-2, the agent being typed in, then Mario alone: episode 1 dies, episode 10 dies, a time lapse of episodes 11 to 79, episode 80 clears the level](assets/demo.gif)
+
+*Left, the game. Right, the agent's own RAM at the same frame: both controllers stay at `$00` from the end of the typing on.*
 
 ![Top: the recorded run, episodes start reaching the flagpole every time after about 60 episodes. Bottom: 192 other runs, learning against a frozen Q table](assets/learning_curve.png)
 
@@ -24,6 +26,11 @@ the loop. The movie is a plain `.fm2` whose last 215,000 rows are empty.
 On screen, **COINS is the episode number** and **SCORE is the progress** in pixels (SMB1 adds a
 fixed 0 at the end). Both use Luigi's counters, which a one-player game never touches. While the time
 bonus is counted at the castle, SMB1 briefly prints Mario's own score there.
+
+**The panel** is drawn afterwards, from the 2 KB of console RAM that Mesen saved with each picture. Nothing in
+the game or the agent knows about it. It shows the controller rows of the movie, the four state bits and the four Q
+values of the current decision, the joypad byte the agent writes, and the whole Q table (red bad, green good, the
+last updated cell framed). Every Q update of the three full episodes is recomputed and must match, or no picture is written.
 
 ## How this differs from running a network on the NES
 
@@ -204,6 +211,7 @@ The sources are valid ca65; `tools/asm6502.py --crosscheck` compares the bytes w
 | `tools/encode_ace_inputs.py` | the `.fm2` |
 | `tools/find_safe_ram.py` | RAM traces |
 | `tools/run_training_and_capture.py` | training in Mesen, log, plot, GIF, video |
+| `tools/panel.py` | the panel beside the game |
 
 ## Credits
 
